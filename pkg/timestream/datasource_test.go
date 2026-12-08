@@ -3,16 +3,21 @@ package timestream
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	timestreamquerytypes "github.com/aws/aws-sdk-go-v2/service/timestreamquery/types"
 	"github.com/grafana/grafana-aws-sdk/pkg/awsauth"
 	"github.com/grafana/grafana-plugin-sdk-go/experimental"
 	"github.com/grafana/timestream-datasource/pkg/models"
+	"net/http"
 	"os"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/timestreamquery"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -29,6 +34,7 @@ func (f *fakeSender) Send(res *backend.CallResourceResponse) error {
 
 type fakeClient struct {
 	output *timestreamquery.QueryOutput
+	err    error
 
 	calls runnerCalls
 }
@@ -39,6 +45,9 @@ type runnerCalls struct {
 
 func (f *fakeClient) Query(_ context.Context, input *timestreamquery.QueryInput, _ ...func(*timestreamquery.Options)) (*timestreamquery.QueryOutput, error) {
 	f.calls.runQuery = append(f.calls.runQuery, input)
+	if f.err != nil {
+		return nil, f.err
+	}
 	return f.output, nil
 }
 
@@ -133,6 +142,109 @@ func TestCallResource(t *testing.T) {
 			if string(sender.res.Body) != test.result {
 				t.Errorf("unexpected result %s", string(sender.res.Body))
 			}
+		})
+	}
+}
+
+func TestCallResource_returnsAPIErrorsAsHTTPResponses(t *testing.T) {
+	apiErr := errors.New("AccessDeniedException: not authorized to perform: timestream:ListMeasures")
+	tests := []struct {
+		path   string
+		method string
+		body   string
+	}{
+		{path: "databases"},
+		{path: "tables", method: "POST", body: `{"database":"db"}`},
+		{path: "measures", method: "POST", body: `{"database":"db","table":"t"}`},
+		{path: "dimensions", method: "POST", body: `{"database":"db","table":"t"}`},
+	}
+	for _, test := range tests {
+		t.Run(test.path, func(t *testing.T) {
+			ts := &timestreamDS{Client: &fakeClient{err: apiErr}}
+			sender := &fakeSender{}
+			err := ts.CallResource(context.Background(), &backend.CallResourceRequest{
+				Method: test.method,
+				Path:   test.path,
+				Body:   []byte(test.body),
+			}, sender)
+			require.NoError(t, err)
+			require.NotNil(t, sender.res)
+			assert.Equal(t, http.StatusInternalServerError, sender.res.Status)
+			assert.JSONEq(t, `{"message":"`+apiErr.Error()+`"}`, string(sender.res.Body))
+		})
+	}
+}
+
+// awsError builds the error shape the AWS SDK returns for a failed API call:
+// a smithy.OperationError wrapping an awshttp.ResponseError carrying the HTTP status.
+func awsError(status int, msg string) error {
+	return &smithy.OperationError{
+		ServiceID:     "Timestream Query",
+		OperationName: "Query",
+		Err: &awshttp.ResponseError{
+			RequestID: "req-123",
+			ResponseError: &smithyhttp.ResponseError{
+				Response: &smithyhttp.Response{Response: &http.Response{StatusCode: status}},
+				Err:      errors.New(msg),
+			},
+		},
+	}
+}
+
+func TestCallResource_preservesAWSErrorStatus(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		want   int
+	}{
+		{name: "403 forbidden", status: http.StatusForbidden, want: http.StatusForbidden},
+		{name: "400 bad request", status: http.StatusBadRequest, want: http.StatusBadRequest},
+		{name: "429 throttled", status: http.StatusTooManyRequests, want: http.StatusTooManyRequests},
+		{name: "502 bad gateway", status: http.StatusBadGateway, want: http.StatusBadGateway},
+		{name: "zero status falls back to default", status: 0, want: http.StatusInternalServerError},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			apiErr := awsError(test.status, "AccessDeniedException: not authorized to perform: timestream:ListDatabases")
+			ts := &timestreamDS{Client: &fakeClient{err: apiErr}}
+			sender := &fakeSender{}
+			err := ts.CallResource(context.Background(), &backend.CallResourceRequest{Path: "databases"}, sender)
+			require.NoError(t, err)
+			require.NotNil(t, sender.res)
+			assert.Equal(t, test.want, sender.res.Status)
+			var body map[string]string
+			require.NoError(t, json.Unmarshal(sender.res.Body, &body))
+			assert.Equal(t, apiErr.Error(), body["message"])
+		})
+	}
+}
+
+func TestCallResource_invalidRequestsReturnBadRequest(t *testing.T) {
+	tests := []struct {
+		name   string
+		path   string
+		method string
+		body   string
+	}{
+		{"tables with GET", "tables", "GET", ""},
+		{"tables with bad body", "tables", "POST", "{"},
+		{"measures with GET", "measures", "GET", ""},
+		{"measures with bad body", "measures", "POST", "{"},
+		{"cancel with GET", "cancel", "GET", ""},
+		{"cancel with bad body", "cancel", "POST", "{"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ts := &timestreamDS{Client: &fakeClient{}}
+			sender := &fakeSender{}
+			err := ts.CallResource(context.Background(), &backend.CallResourceRequest{
+				Method: test.method,
+				Path:   test.path,
+				Body:   []byte(test.body),
+			}, sender)
+			require.NoError(t, err)
+			require.NotNil(t, sender.res)
+			assert.Equal(t, http.StatusBadRequest, sender.res.Status)
 		})
 	}
 }
